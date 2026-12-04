@@ -97,6 +97,11 @@ SMTP_SERVERS = {
 
 EMAIL_CODE_PATTERN = re.compile(r'(?<!\d)(\d{8})(?!\d)')
 EMAIL_CODE_KEYWORDS = ('验证码', 'verification code', 'login code', 'code')
+# 站点返回这些提示时说明今天已经签到过了，备用时段的运行不再重复推送。
+# 这里不用宽泛的“已签到”，避免把“本月已签到 3 天”这类成功提示误判成重复。
+CHECKIN_DONE_KEYWORDS = ('已经签到', '今日已签到', '今天已签到', '已签到过',
+                         '签到过了', '重复签到',
+                         'already checked', 'already signed')
 
 
 def guess_imap_host(mailbox):
@@ -629,6 +634,12 @@ def login(session, header, user, pwd):
     return False, response.get('msg', '登录接口未返回提示信息')
 
 
+def already_checked_in(message):
+    """判断签到接口的提示是否表示今天已经签到过。"""
+    text = (message or '').lower()
+    return any(keyword.lower() in text for keyword in CHECKIN_DONE_KEYWORDS)
+
+
 def push(content):
     """通过 Server酱 推送结果。"""
     if SCKEY != '':
@@ -660,8 +671,12 @@ def sign(order, user, pwd):
         res2 = session.post(url=check_url, headers=header, timeout=30).text
         print(res2)
         result = json.loads(res2)
-        print(result['msg'])
-        push(result['msg'])
+        msg = result.get('msg') or res2
+        print(msg)
+        if already_checked_in(msg):
+            print('今日已签到过，跳过重复推送')
+        else:
+            push(msg)
     except Exception as ex:
         print('签到失败')
         print("出现如下异常%s" % ex)

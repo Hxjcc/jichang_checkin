@@ -2,15 +2,25 @@ name: "Common airport Checkin"
 
 on:
   schedule:
-    - cron: "10 16 * * *"  # scheduled at 00:10 (UTC+8) everyday
+    # GitHub 的 schedule 只是“尽力而为”，高峰期可能延迟数小时甚至丢弃当天的触发，
+    # 所以每天安排 3 个时段：主时段没跑成时，后面的时段可以补上。
+    - cron: "10 16 * * *"  # 00:10 (UTC+8) 主时段
+    - cron: "10 0 * * *"   # 08:10 (UTC+8) 备用
+    - cron: "10 8 * * *"   # 16:10 (UTC+8) 备用
   workflow_dispatch:
 
 env:
   RUN_ENV: 'prod'
 
+# 多个时段可能因调度延迟而同时触发，串行执行避免同时登录、同时读邮箱
+concurrency:
+  group: airport-checkin
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # if: github.ref == 'refs/heads/master'
 
     steps:
