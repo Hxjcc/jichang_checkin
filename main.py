@@ -2,16 +2,23 @@ import email
 import imaplib
 import json
 import os
+import random
 import re
 import smtplib
+import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
 import requests
-from geeked import Geeked
-import geeked.sign as geeked_sign
+
+from gt4 import solvers as gt4_solvers
+from gt4 import track as gt4_track
+from gt4.models import MODEL_SPECS, ensure_model
+from gt4.protocol import CaptchaApiError, CaptchaVerifyError, GeetestClient
 
 # 机场的地址
 url = os.environ.get('URL')
@@ -40,10 +47,11 @@ check_url = '{}/user/checkin'.format(url)
 
 MAX_RETRIES = 3
 MAX_EMAIL_CODE_TRIES = 2
-# 验证码：站点现在只下发需要交互识别的类型，用本地 word 求解器 + 反复换图重试
-MAX_CAPTCHA_LOADS = int(os.environ.get('MAX_CAPTCHA_LOADS') or '20')
-MAX_CAPTCHA_SOLVES = int(os.environ.get('MAX_CAPTCHA_SOLVES') or '5')
-CAPTCHA_ATTEMPT_INTERVAL = float(os.environ.get('CAPTCHA_ATTEMPT_INTERVAL') or '2')
+# 验证码：本地 ONNX 求解 icon / word / nine 三类交互验证，支持 ai 无感回退。
+# MAX_CAPTCHA_SOLVES 只统计真正提交给极验 /verify 的次数，本地识别失败只计入取图数。
+MAX_CAPTCHA_LOADS = int(os.environ.get('MAX_CAPTCHA_LOADS') or '50')
+MAX_CAPTCHA_SOLVES = int(os.environ.get('MAX_CAPTCHA_SOLVES') or '10')
+CAPTCHA_ATTEMPT_INTERVAL = float(os.environ.get('CAPTCHA_ATTEMPT_INTERVAL') or '1.5')
 # 站点发不出验证码邮件时，请它重发的次数与间隔
 MAX_EMAIL_RESENDS = int(os.environ.get('MAX_EMAIL_RESENDS') or '3')
 EMAIL_RESEND_INTERVAL = float(os.environ.get('EMAIL_RESEND_INTERVAL') or '10')
@@ -139,93 +147,150 @@ def login_succeeded(response):
     )
 
 
-def trace_captcha_errors():
-    """验证码接口解析失败时打印原始返回，避免只看到 KeyError: 'data'。"""
-    original = Geeked.format_response
-    if getattr(original, '_trace_installed', False):
-        return
+_MODEL_WARM_LOCK = threading.Lock()
+_MODEL_WARM_STARTED = False
 
-    def traced(self, response):
+
+def _warm_models():
+    for key in MODEL_SPECS:
         try:
-            return original(self, response)
-        except Exception:
-            print('验证码接口返回异常，原始内容: {}'.format(response[:400]))
-            raise
-
-    traced._trace_installed = True
-    Geeked.format_response = traced
+            ensure_model(key)
+        except Exception as ex:
+            print('模型预下载失败（{}）: {}'.format(key, str(ex)[:160]))
 
 
-class ClickSolver:
-    """把本地求解器的坐标接到 geeked 的「点击类」载荷分支上。
+def warm_models_async():
+    """后台预下载所有 ONNX 模型，与首次取验证码并行，避免首次解题卡在下载上。"""
+    global _MODEL_WARM_STARTED
+    with _MODEL_WARM_LOCK:
+        if _MODEL_WARM_STARTED:
+            return
+        _MODEL_WARM_STARTED = True
+    threading.Thread(target=_warm_models, daemon=True).start()
 
-    geeked 根据 risk_type 决定 w 载荷的结构，点击类走的是 icon 分支，
-    所以这里把它内部的 IconSolver 换成我们自己的实现。
-    mode 由 solve_captcha 按实际下发的类型设置（word / icon）。
+
+def _download_static(path, retries=3):
+    url = 'https://static.geetest.com/' + path.lstrip('/')
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(url, timeout=20)
+            resp.raise_for_status()
+            return resp.content
+        except Exception as ex:
+            last_err = ex
+            time.sleep(0.8 * attempt)
+    raise RuntimeError('下载验证码图片失败: {}'.format(last_err))
+
+
+def _prepare_captcha_answer(data):
+    """下载图片并在本地求解，返回 (extra_fields, track_payload, risk_type)。
+
+    此函数只包含本地下载与识别，抛出异常时不消耗极验提交次数。
     """
+    ctype = data.get('captcha_type')
+    if ctype in (None, 'ai', 'invisible'):
+        return {}, None, 'ai'
 
-    mode = 'word'
+    ques_paths = list(data.get('ques') or [])
+    with ThreadPoolExecutor(max_workers=max(2, min(5, len(ques_paths) + 1))) as pool:
+        main_future = pool.submit(_download_static, data['imgs'])
+        ques_futures = [pool.submit(_download_static, p) for p in ques_paths]
+        main_raw = main_future.result()
+        ques = [f.result() for f in ques_futures]
 
-    def __init__(self, imgs, ques):
-        self.imgs = imgs
-        self.ques = list(ques or [])
+    if ctype == 'nine':
+        cells = gt4_solvers.solve_nine(main_raw, ques, data.get('nine_nums') or 3)
+        track_payload, passtime = gt4_track.gen_nine_track(cells)
+        return {'userresponse': cells, 'passtime': passtime}, track_payload, 'nine'
 
-    def find_icon_position(self):
-        import gt4_word
-        return gt4_word.solve_from_urls(self.imgs, self.ques, mode=ClickSolver.mode)
+    if ctype == 'icon':
+        icon_type = gt4_solvers.detect_icon_type(ques_paths)
+        clicks = gt4_solvers.solve_icon(main_raw, ques, icon_type=icon_type)
+    elif ctype == 'word':
+        clicks = gt4_solvers.solve_word(main_raw, ques)
+    else:
+        raise ValueError('暂不支持的验证码类型 {}'.format(ctype))
+
+    userresponse = [[int(round(x * 10000)), int(round(y * 10000))] for x, y in clicks]
+    track_payload, passtime = gt4_track.gen_click_track(clicks)
+    return {'userresponse': userresponse, 'passtime': passtime}, track_payload, ctype
 
 
 def solve_captcha():
-    """反复取验证码，拿到 word/icon 类型就本地求解，失败就换一张重试。"""
-    try:
-        import gt4_word  # noqa: F401
-    except Exception as ex:
-        print('本地求解器不可用（{}），回退无感模式'.format(ex))
-        return Geeked(CAPTCHA_ID, 'ai').solve()
+    """本地求解 icon / word / nine 验证码，失败自动换图重试。
 
-    trace_captcha_errors()
-    geeked_sign.IconSolver = ClickSolver
+    返回站点登录所需的 seccode 字典；达到次数上限或持续触发 IP 风控时返回 None。
+    """
+    warm_models_async()
     loads = 0
-    solves = 0
-    while loads < MAX_CAPTCHA_LOADS and solves < MAX_CAPTCHA_SOLVES:
+    submits = 0
+    local_fails = 0
+    forbidden_streak = 0
+
+    while loads < MAX_CAPTCHA_LOADS and submits < MAX_CAPTCHA_SOLVES:
         loads += 1
+        client = GeetestClient(CAPTCHA_ID, risk_type='icon', lang='zh')
         try:
-            client = Geeked(CAPTCHA_ID, 'icon')
             data = client.load_captcha()
+        except CaptchaApiError as ex:
+            wait = max(10.0, CAPTCHA_ATTEMPT_INTERVAL * 4) if '429' in str(ex) else CAPTCHA_ATTEMPT_INTERVAL
+            print('第 {} 张验证码获取失败: {}'.format(loads, str(ex)[:140]))
+            time.sleep(wait)
+            continue
         except Exception as ex:
-            print('第 {} 张验证码获取失败: {}'.format(loads, ex))
+            print('第 {} 张验证码获取异常: {}'.format(loads, str(ex)[:140]))
             time.sleep(CAPTCHA_ATTEMPT_INTERVAL)
             continue
+
         captcha_type = data.get('captcha_type')
-        # 万一站点改回无感验证（不下发 icon/nine/word 等交互类型），
-        # 仍按原来的无感方式提交这一张，不必等重试耗尽
-        if captcha_type in (None, 'ai', 'invisible'):
-            solves += 1
-            try:
-                # lot_number 与 load 时的 risk_type 绑定，必须用 ai 身份重新取一张再提交，
-                # 否则服务端会回 -50303 illegal lot_number
-                seccode = Geeked(CAPTCHA_ID, 'ai').solve()
-                print('无感验证通过（第 {} 张）'.format(loads))
-                return seccode
-            except Exception as ex:
-                print('第 {} 张无感提交未通过: {}'.format(loads, str(ex)[:160]))
-                time.sleep(CAPTCHA_ATTEMPT_INTERVAL)
-                continue
-        if captcha_type not in ('word', 'icon'):
-            print('第 {} 张是 {} 类型，换一张...'.format(loads, captcha_type))
+        supported = ('icon', 'word', 'nine', 'ai', 'invisible', None)
+        if captcha_type not in supported:
+            print('第 {} 张是暂不支持的 {} 类型，换一张...'.format(loads, captcha_type))
+            time.sleep(min(1.0, CAPTCHA_ATTEMPT_INTERVAL))
+            continue
+
+        try:
+            extra, track_payload, submit_rt = _prepare_captcha_answer(data)
+        except Exception as ex:
+            local_fails += 1
+            print('第 {} 张（{}）本地识别未通过，换一张（不消耗提交次数）: {}'.format(
+                loads, captcha_type, str(ex)[:120]))
             time.sleep(CAPTCHA_ATTEMPT_INTERVAL)
             continue
-        solves += 1
-        ClickSolver.mode = captcha_type
-        client.lot_number = data['lot_number']
+
+        submits += 1
         try:
-            seccode = client.submit_captcha(data)
-            print('验证码通过（第 {} 张，{} 类型，第 {} 次求解）'.format(loads, captcha_type, solves))
+            seccode = client.submit_captcha(data, extra, track_payload, risk_type=submit_rt)
+            print('验证码通过（第 {} 张取图，{} 类型，第 {} 次提交）'.format(loads, captcha_type, submits))
             return seccode
+        except CaptchaVerifyError as ex:
+            result_name = (ex.result or {}).get('result')
+            if result_name == 'forbidden':
+                forbidden_streak += 1
+                wait = min(30.0, 5.0 * forbidden_streak)
+                print('第 {} 次提交触发极验风控 forbidden（连续第 {} 次），冷却 {} 秒'.format(
+                    submits, forbidden_streak, int(wait)))
+                if forbidden_streak >= 5:
+                    print('连续 5 次被极验拒绝，当前出口 IP 可能被临时风控，提前结束本轮')
+                    break
+                time.sleep(wait)
+                continue
+            forbidden_streak = 0
+            fail_count = (ex.result or {}).get('fail_count')
+            extra_info = 'fail_count={}'.format(fail_count) if fail_count is not None else str(ex)[:120]
+            print('第 {} 次提交未通过（{} 类型，{}）'.format(submits, captcha_type, extra_info))
+        except CaptchaApiError as ex:
+            wait = max(10.0, CAPTCHA_ATTEMPT_INTERVAL * 4) if '429' in str(ex) else CAPTCHA_ATTEMPT_INTERVAL
+            print('第 {} 次提交接口异常: {}'.format(submits, str(ex)[:140]))
+            time.sleep(wait)
+            continue
         except Exception as ex:
-            print('第 {} 次求解未通过: {}'.format(solves, str(ex)[:160]))
-            time.sleep(CAPTCHA_ATTEMPT_INTERVAL)
-    print('验证码求解失败（共取 {} 张，尝试求解 {} 次）'.format(loads, solves))
+            print('第 {} 次提交出现异常: {}'.format(submits, str(ex)[:140]))
+
+        time.sleep(CAPTCHA_ATTEMPT_INTERVAL + random.uniform(0, 0.5))
+
+    print('验证码求解失败（共取 {} 张，提交 {} 次，本地识别未出结果 {} 次）'.format(loads, submits, local_fails))
     return None
 
 
@@ -566,13 +631,33 @@ def reverse_email_verify(session, header, user):
 def login(session, header, user, pwd):
     """完成分阶段登录，返回 (是否成功, 提示信息)。"""
     # 先访问登录页，建立与浏览器一致的会话，并记录页面加载时间。
-    login_page = session.get(url=login_url, headers=header, timeout=30)
-    login_page.raise_for_status()
+    # 站点偶发 500 时做有限重试，避免一次抖动直接漏签。
+    last_page_err = None
+    for attempt in range(1, 4):
+        try:
+            login_page = session.get(url=login_url, headers=header, timeout=30)
+            login_page.raise_for_status()
+            last_page_err = None
+            break
+        except requests.RequestException as ex:
+            last_page_err = ex
+            if attempt < 3:
+                print('访问登录页失败（第 {} 次）: {}，稍后重试...'.format(attempt, ex))
+                time.sleep(5 * attempt)
+    if last_page_err is not None:
+        raise last_page_err
     started_at = time.time()
     page_loaded_at = int(started_at * 1000)
 
-    # 求解 GeeTest V4 验证码
-    captcha = solve_captcha()
+    # 求解 GeeTest V4 验证码（一轮极端失败后最多再来一轮）
+    captcha = None
+    for round_no in range(1, 3):
+        captcha = solve_captcha()
+        if captcha is not None:
+            break
+        if round_no < 2:
+            print('第一轮验证码未通过，休息 10 秒后开启第二轮...')
+            time.sleep(10)
     if captcha is None:
         return False, '验证码求解失败，跳过此账号'
 
@@ -665,7 +750,7 @@ def sign(order, user, pwd):
         if not ok:
             print(f'登录失败: {message}')
             push(f'登录失败: {message}')
-            return
+            return False
 
         # 进行签到
         res2 = session.post(url=check_url, headers=header, timeout=30).text
@@ -675,23 +760,32 @@ def sign(order, user, pwd):
         print(msg)
         if already_checked_in(msg):
             print('今日已签到过，跳过重复推送')
-        else:
-            push(msg)
+            return True
+        push(msg)
+        # SSPanel 签到成功 ret=1；其它明确非 1 的返回视为未成功
+        return str(result.get('ret')) == '1' or result.get('ret') is None
     except Exception as ex:
         print('签到失败')
         print("出现如下异常%s" % ex)
         push('签到失败')
-    print('===账号{order}签到结束===\n'.format(order=order))
+        return False
+    finally:
+        print('===账号{order}签到结束===\n'.format(order=order))
 
 
 if __name__ == '__main__':
-    configs = config.splitlines()
+    configs = [line.strip() for line in (config or '').splitlines() if line.strip()]
     if len(configs) % 2 != 0 or len(configs) == 0:
         print('配置文件格式错误')
-        exit()
-    user_quantity = len(configs)
-    user_quantity = user_quantity // 2
+        sys.exit(1)
+    warm_models_async()
+    user_quantity = len(configs) // 2
+    fail_count = 0
     for i in range(user_quantity):
         user = configs[i * 2]
         pwd = configs[i * 2 + 1]
-        sign(i, user, pwd)
+        if not sign(i, user, pwd):
+            fail_count += 1
+    print('本轮共 {} 个账号，成功 {} 个，失败 {} 个'.format(user_quantity, user_quantity - fail_count, fail_count))
+    # 有账号失败时返回非零退出码，让 GitHub Actions 如实显示失败，不再出现“假成功”
+    sys.exit(1 if fail_count else 0)

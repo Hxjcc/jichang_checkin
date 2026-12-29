@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+.venv/
+.gt_cache/
+geeked/
