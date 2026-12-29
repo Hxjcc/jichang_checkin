@@ -42,7 +42,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Cache ONNX models
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .gt_cache
           key: geetest-models-v1-${{ hashFiles('gt4/models.py') }}
